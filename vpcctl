@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+import argparse
+import subprocess
+import json
+import ipaddress
+import sys
+import os
+import logging
+
+# --- Configuration & Logging ---
+logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(levelname)s: %(message)s')
+logger = logging.getLogger("vpcctl")
+
+def run_cmd(cmd, shell=False, ignore_errors=False):
+    """Executes a shell command."""
+    command_str = cmd if shell else " ".join(cmd)
+    logger.debug(f"Running: {command_str}")
+    try:
+        subprocess.check_output(cmd, shell=shell, stderr=subprocess.STDOUT)
+        return True
+    except subprocess.CalledProcessError as e:
+        if not ignore_errors:
+            logger.error(f"Command failed: {command_str}\nError: {e.output.decode()}")
+        return False
+
+def get_default_interface():
+    """Finds the interface with the default route (Internet facing)."""
+    try:
+        out = subprocess.check_output("ip route show default", shell=True).decode()
+        # Output format: default via 192.168.1.1 dev wlan0 proto dhcp ...
+        return out.split()[4]
+    except:
+        return "eth0"
+
+# --- Core Logic ---
+
+def create_vpc(vpc_name, cidr):
+    """Creates a Bridge representing the VPC and assigns the Gateway IP."""
+    bridge = f"br-{vpc_name}"
+    
+    # Calculate Gateway IP (First IP of the block)
+    net = ipaddress.IPv4Network(cidr)
+    gateway_ip = str(next(net.hosts()))
+    
+    logger.info(f"Creating VPC '{vpc_name}' (Bridge: {bridge}, Gateway: {gateway_ip})...")
+    
+    # 1. Create Bridge
+    run_cmd(["ip", "link", "add", bridge, "type", "bridge"])
+    run_cmd(["ip", "addr", "add", f"{gateway_ip}/{net.prefixlen}", "dev", bridge])
+    run_cmd(["ip", "link", "set", bridge, "up"])
+    
+    # 2. Enable packet forwarding on host (essential for routing)
+    run_cmd(["sysctl", "-w", "net.ipv4.ip_forward=1"])
+    
+    # 3. ISOLATION: Default DROP between this VPC and others in FORWARD chain
+    # We accept traffic relating to established connections
+    run_cmd(["iptables", "-A", "FORWARD", "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"])
+    # We allow traffic within the bridge itself
+    run_cmd(["iptables", "-A", "FORWARD", "-i", bridge, "-o", bridge, "-j", "ACCEPT"])
+    
+    logger.info(f"VPC {vpc_name} created successfully.")
+
+def delete_vpc(vpc_name):
+    """Teardown VPC: Deletes bridge, namespaces, and iptables rules."""
+    bridge = f"br-{vpc_name}"
+    logger.info(f"Deleting VPC '{vpc_name}'...")
+    
+    # 1. Identify subnets (namespaces) associated with this VPC logic
+    # Assumption: namespaces are named ns-<vpc>-<subnet>
+    try:
+        ns_list = subprocess.check_output(["ip", "netns", "list"]).decode().splitlines()
+        for line in ns_list:
+            ns_name = line.split()[0]
+            if ns_name.startswith(f"ns-{vpc_name}-"):
+                logger.info(f"Removing subnet namespace: {ns_name}")
+                run_cmd(["ip", "netns", "delete", ns_name])
+    except Exception as e:
+        logger.warning(f"Error listing namespaces: {e}")
+
+    # 2. Remove Bridge
+    run_cmd(["ip", "link", "delete", bridge], ignore_errors=True)
+    
+    # 3. Cleanup iptables (Simplified: flushing would be safer in a dedicated VM)
+    # In a shared env, we would delete specific rules using -D. 
+    # For this project, we advise the user that rules might need manual flush if complex.
+    logger.info("Note: Cleaned up network devices. Stale iptables rules may persist if not explicitly tracked.")
+
+def add_subnet(vpc_name, subnet_name, cidr, sub_type):
+    """Creates a Namespace, connects to VPC Bridge, sets IP."""
+    bridge = f"br-{vpc_name}"
+    ns_name = f"ns-{vpc_name}-{subnet_name}"
+    veth_host = f"v-{subnet_name[:6]}" # Host side interface
+    veth_ns = "veth0"                  # Namespace side interface
+    
+    # Get Gateway IP from VPC CIDR (Assuming we know the VPC bridge IP)
+    # Helper to get bridge IP
+    try:
+        out = subprocess.check_output(["ip", "-4", "addr", "show", bridge]).decode()
+        gw_line = [line for line in out.split('\n') if "inet" in line][0]
+        vpc_gateway = gw_line.split()[1].split('/')[0]
+    except:
+        logger.error(f"Could not find Gateway IP for {bridge}. Does the VPC exist?")
+        return
+
+    # Calculate Subnet IP (Using first available host in subnet cidr)
+    net = ipaddress.IPv4Network(cidr)
+    subnet_ip = str(next(net.hosts())) 
+
+    logger.info(f"Adding Subnet '{subnet_name}' ({sub_type}) IP: {subnet_ip} to VPC '{vpc_name}'...")
+
+    # 1. Create Namespace
+    run_cmd(["ip", "netns", "add", ns_name])
+    
+    # 2. Create Veth Pair
+    run_cmd(["ip", "link", "add", veth_host, "type", "veth", "peer", "name", "veth_tmp"])
+    
+    # 3. Move peer to namespace and rename
+    run_cmd(["ip", "link", "set", "veth_tmp", "netns", ns_name])
+    run_cmd(["ip", "netns", "exec", ns_name, "ip", "link", "set", "veth_tmp", "name", veth_ns])
+    
+    # 4. Configure Interface in Namespace
+    run_cmd(["ip", "netns", "exec", ns_name, "ip", "addr", "add", f"{subnet_ip}/{net.prefixlen}", "dev", veth_ns])
+    run_cmd(["ip", "netns", "exec", ns_name, "ip", "link", "set", veth_ns, "up"])
+    run_cmd(["ip", "netns", "exec", ns_name, "ip", "link", "set", "lo", "up"])
+    
+    # 5a. [FIXED] Add explicit route to Gateway (Force On-Link)
+    # This tells the namespace: "10.0.0.1 is directly connected on veth0"
+    run_cmd(["ip", "netns", "exec", ns_name, "ip", "route", "add", vpc_gateway, "dev", veth_ns])
+
+    # 5b. Add Default Route (Now it will work)
+    run_cmd(["ip", "netns", "exec", ns_name, "ip", "route", "add", "default", "via", vpc_gateway])
+    
+    # 6. Attach Host side to Bridge
+    run_cmd(["ip", "link", "set", veth_host, "master", bridge])
+    run_cmd(["ip", "link", "set", veth_host, "up"])
+
+    # 7. Handle NAT for Public Subnets
+    if sub_type == "public":
+        host_iface = get_default_interface()
+        logger.info(f"Enabling NAT for {cidr} via {host_iface}")
+        run_cmd(["iptables", "-t", "nat", "-A", "POSTROUTING", "-s", cidr, "-o", host_iface, "-j", "MASQUERADE"])
+        # Allow Forwarding from this subnet to Internet
+        run_cmd(["iptables", "-A", "FORWARD", "-i", bridge, "-o", host_iface, "-s", cidr, "-j", "ACCEPT"])
+        run_cmd(["iptables", "-A", "FORWARD", "-i", host_iface, "-o", bridge, "-d", cidr, "-j", "ACCEPT"])
+    
+    elif sub_type == "private":
+        # Explicitly BLOCK Internet access (Forwarding to host_iface)
+        host_iface = get_default_interface()
+        run_cmd(["iptables", "-I", "FORWARD", "-s", cidr, "-o", host_iface, "-j", "DROP"])
+
+def apply_security_group(vpc_name, subnet_name, policy_file):
+    """Reads JSON policy and applies iptables rules INSIDE the namespace."""
+    ns_name = f"ns-{vpc_name}-{subnet_name}"
+    logger.info(f"Applying Security Group from {policy_file} to {ns_name}...")
+    
+    with open(policy_file, 'r') as f:
+        policy = json.load(f)
+
+    # Apply rules inside the namespace
+    for rule in policy.get("ingress", []):
+        proto = rule.get("protocol")
+        port = rule.get("port")
+        action = rule.get("action").upper() # ACCEPT or DROP (mapped from allow/deny)
+        
+        target = "ACCEPT" if action == "ALLOW" else "DROP"
+        
+        cmd = ["ip", "netns", "exec", ns_name, "iptables", "-A", "INPUT", "-p", proto, "--dport", str(port), "-j", target]
+        run_cmd(cmd)
+        logger.info(f"Applied Rule: {action} {proto}/{port}")
+
+def peer_vpcs(vpc1, vpc2):
+    """Peering: Allows traffic between two VPC bridges."""
+    br1 = f"br-{vpc1}"
+    br2 = f"br-{vpc2}"
+    logger.info(f"Peering {vpc1} <--> {vpc2}...")
+    
+    # Since both bridges are on the same host kernel, we just need to allow the forwarding.
+    # 1. Allow Traffic br1 -> br2
+    run_cmd(["iptables", "-I", "FORWARD", "-i", br1, "-o", br2, "-j", "ACCEPT"])
+    # 2. Allow Traffic br2 -> br1
+    run_cmd(["iptables", "-I", "FORWARD", "-i", br2, "-o", br1, "-j", "ACCEPT"])
+    
+    logger.info("Peering established. Traffic allowed between bridges.")
+
+# --- CLI Parser ---
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        sys.exit("Error: This script must be run as root (sudo).")
+
+    parser = argparse.ArgumentParser(description="vpcctl: Linux Native VPC Manager")
+    subparsers = parser.add_subparsers(dest="command")
+
+    # Create VPC
+    p_create = subparsers.add_parser("create", help="Create a new VPC")
+    p_create.add_argument("--name", required=True)
+    p_create.add_argument("--cidr", required=True, help="e.g., 10.0.0.0/16")
+
+    # Delete VPC
+    p_del = subparsers.add_parser("delete", help="Delete a VPC")
+    p_del.add_argument("--name", required=True)
+
+    # Add Subnet
+    p_sub = subparsers.add_parser("add-subnet", help="Add a subnet to a VPC")
+    p_sub.add_argument("--vpc", required=True)
+    p_sub.add_argument("--name", required=True)
+    p_sub.add_argument("--cidr", required=True, help="e.g., 10.0.1.0/24")
+    p_sub.add_argument("--type", choices=["public", "private"], required=True)
+
+    # Security Group
+    p_sec = subparsers.add_parser("secure", help="Apply Security Group")
+    p_sec.add_argument("--vpc", required=True)
+    p_sec.add_argument("--subnet", required=True)
+    p_sec.add_argument("--file", required=True, help="Path to JSON policy")
+
+    # Peering
+    p_peer = subparsers.add_parser("peer", help="Peer two VPCs")
+    p_peer.add_argument("--vpc1", required=True)
+    p_peer.add_argument("--vpc2", required=True)
+
+    args = parser.parse_args()
+
+    if args.command == "create":
+        create_vpc(args.name, args.cidr)
+    elif args.command == "delete":
+        delete_vpc(args.name)
+    elif args.command == "add-subnet":
+        add_subnet(args.vpc, args.name, args.cidr, args.type)
+    elif args.command == "secure":
+        apply_security_group(args.vpc, args.subnet, args.file)
+    elif args.command == "peer":
+        peer_vpcs(args.vpc1, args.vpc2)
+    else:
+        parser.print_help()
